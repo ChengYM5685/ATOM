@@ -20,6 +20,7 @@ import torch
 
 from atom.models.qwen38.mono.config import BATCHES, SPEC
 from atom.models.qwen38.mono.kernels.blocks.moe import MoEArgs
+from atom.models.qwen38.mono.kernels.blocks.moe_line import set_native_experts_layout
 from atom.models.qwen38.mono.kernels.layer import LayerKernel
 from atom.models.qwen38.mono.kernels.prep import VerifyPrep, fused_puts
 from atom.models.qwen38.mono.kernels.program import Scenario
@@ -37,7 +38,13 @@ from atom.models.qwen38.mono.step_meta import (
     target_puts,
     verify_step,
 )
-from atom.models.qwen38.mono.weights import load_layer, own_experts
+from atom.models.qwen38.mono.weights import (
+    load_layer,
+    native_experts,
+    own_experts,
+    verify_native_experts,
+)
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -315,17 +322,47 @@ class TargetRunner:
                 f"ReplaySSM ({replay} records)" if replay else "classic",
             )
             self.layers = []
+            # ATOM's own expert tensors, read in place when every layer holds them in the layout ``LineMoE``
+            # plans (``weights.native_experts``); else Mono's own copy for every layer (one layout per program)
+            first, why = native_experts(layers[0], 0, checkpoint, geo, MoEArgs())
+            native = first is not None
+            set_native_experts_layout(native)
             for i in range(geo.layers):
                 kind = "qsa" if geo.layer_kind(i) == "qsa" else "delta"
                 q = load_layer(i, checkpoint, geo, kind, experts=False)
-                experts = own_experts(i, checkpoint, geo, MoEArgs())
+                if not native:
+                    experts = own_experts(i, checkpoint, geo, MoEArgs())
+                else:
+                    experts, why = (
+                        (first, "")
+                        if i == 0
+                        else native_experts(layers[i], i, checkpoint, geo, MoEArgs())
+                    )
+                    if experts is None:
+                        raise RuntimeError(
+                            f"Qwen mono: layer 0's experts are read in place but {why}"
+                        )
+                    if envs.ATOM_QWEN38_MONO_VERIFY_EXPERTS and i in (
+                        0,
+                        geo.layers - 1,
+                    ):
+                        verify_native_experts(i, checkpoint, geo, MoEArgs(), experts)
                 self.layers.append(Layer(q, self.kernels, experts))
                 logger.info("Qwen mono: layer %d (%s) loaded", i, kind)
             for a, b in zip(self.layers, self.layers[1:]):
                 a.next = b
-            logger.info(
-                "Qwen mono: own A8W4 expert copies for %d layers", len(self.layers)
-            )
+            if native:
+                logger.info(
+                    "Qwen mono: ATOM's A8W4 experts read in place for %d layers",
+                    len(self.layers),
+                )
+                torch.cuda.empty_cache()
+            else:
+                logger.info(
+                    "Qwen mono: own A8W4 expert copies for %d layers (%s)",
+                    len(self.layers),
+                    why,
+                )
             rows = SPEC * max(BATCHES)
             width = inner.hc_count * inner.config.hidden_size
             self.io = [

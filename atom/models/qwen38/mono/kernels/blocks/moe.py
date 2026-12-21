@@ -95,11 +95,22 @@ class Experts:
     n_stored: int
     k_stored: int
     gate_up: bool
+    # 0: gate / up interleaved per 16-row block (Mono's own copy). Else ATOM's own (unpadded, gate-then-up)
+    # tensors: the stored rows of one half; the scale codes' K is padded to 256 (aiter's ``shuffle_scale``).
+    split: int = 0
 
     def __post_init__(self):
-        if self.n % 16 or self.k % 128 or self.n_stored % 32 or self.k_stored % 256:
+        if self.n % 16 or self.k % 128 or self.n_stored % 32 or self.k_stored % 128:
             raise ValueError(
-                f"{self}: n % 16, k % 128, n_stored % 32 and k_stored % 256 must be 0"
+                f"{self}: n % 16, k % 128, n_stored % 32 and k_stored % 128 must be 0"
+            )
+        if self.gate_up and not self.split and self.k_stored % 256:
+            raise ValueError(f"{self}: an interleaved slot needs k_stored % 256 == 0")
+        if self.split and (
+            not self.gate_up or self.n_stored != 2 * self.split or self.split % 32
+        ):
+            raise ValueError(
+                f"{self}: split halves need gate_up, n_stored == 2 x split, split % 32 == 0"
             )
         if self.n > self.n_stored or self.k > self.k_stored:
             raise ValueError(
@@ -110,6 +121,11 @@ class Experts:
     def w_bytes(self) -> int:  # one expert's weights
         return self.n_stored * self.k_stored // 2
 
+    @property
+    def ks_stored(self) -> int:
+        """The scale codes' stored K (aiter pads K / 32 to a multiple of 8)."""
+        return -(-self.k_stored // 256) * 256
+
     def weight_specs(self) -> tuple:
         from atom.models.qwen38.mono.kernels.weights.source import (
             E8M0,
@@ -118,6 +134,10 @@ class Experts:
         )
 
         params = (("gate_up", self.gate_up), ("n", self.n), ("k", self.k))
+        if self.split:
+            params += (("split", self.split),)
+        if self.ks_stored != self.k_stored:
+            params += (("k_weights", self.k_stored),)
         return (
             WeightSpec(
                 self.w,
@@ -130,7 +150,7 @@ class Experts:
             WeightSpec(
                 self.s,
                 "aiter.e8m0.moe",
-                (self.slots * self.n_stored, self.k_stored // 32),
+                (self.slots * self.n_stored, self.ks_stored // 32),
                 E8M0,
                 params=params + (("experts", self.slots),),
             ),
@@ -189,6 +209,8 @@ class _GPlan:
     lg_total: int
     rows_all: int = 0  # the step's rows (chunks of ``rows``; 0: one chunk)
     kind: str = "swiglu"  # linear._items' epilogue kind (gate_up)
+    # ``Experts.split``: stored rows of one half (gate-then-up), 0: interleaved
+    split: int = 0
 
     @property
     def xk(
@@ -213,8 +235,16 @@ class _GPlan:
         return self.n_stored * self.k_stored // 2
 
     @property
+    def ks_stored(self):  # the scale codes' stored K (``Experts.ks_stored``)
+        return -(-self.k_stored // 256) * 256
+
+    @property
     def s_bytes(self):  # one expert's scales
-        return self.n_stored * self.k_stored // 32
+        return self.n_stored * self.ks_stored // 32
+
+    @property
+    def spairs(self):  # stored K-step pairs of the scale codes
+        return self.ks_stored // 256
 
     @property
     def steps(self):  # stored K steps of an expert
@@ -498,18 +528,28 @@ def _tensor_rsrc(k, p):
     )
 
 
+def _phys(p, rg):
+    """The stored row group of logical row group ``rg`` (gate_up: gate / up interleaved, ``2 j + half``): itself in
+    an interleaved slot; ``half x split / 16 + j`` in ATOM's gate-then-up halves (``p.split``).
+    """
+    if not getattr(p, "split", 0):
+        return rg
+    return (rg % 2) * (p.split // 16) + rg // 2
+
+
 def _w_issue(p, r_w, e, rg, st, lane, valid, cm=gemv.CM_NT):
     """The 16 B of expert ``e``'s weight unit (row group ``rg``, K step ``st``) of this lane (0 if
     not valid)."""
     return gemv.load_weight(
-        r_w, e * (p.w_bytes // 1024) + rg * p.steps + st, lane, valid, cm=cm
+        r_w, e * (p.w_bytes // 1024) + _phys(p, rg) * p.steps + st, lane, valid, cm=cm
     )
 
 
 def _s_issue(p, r_s, e, rg, k1, lane):
-    """Expert ``e``'s scale dword of row-group pair ``rg // 2``, K-step pair ``k1`` of this lane:
-    codes of (rg pair, st pair) at byte ``2 (st % 2) + rg % 2``."""
-    off = e * (p.s_bytes // 4) + ((rg // 2) * (p.steps // 2) + k1) * 64 + lane
+    """Expert ``e``'s scale dword of stored row-group pair ``_phys(rg) // 2``, K-step pair ``k1`` of this lane:
+    codes of (row-group pair, st pair) at byte ``2 (st % 2) + _phys(rg) % 2`` (``_code``).
+    """
+    off = e * (p.s_bytes // 4) + ((_phys(p, rg) // 2) * p.spairs + k1) * 64 + lane
     return fx.Int32(
         bo.buffer_load(r_s, off, vec_width=1, dtype=T.i32, cache_modifier=0)
     )

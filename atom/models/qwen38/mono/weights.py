@@ -19,6 +19,7 @@ from safetensors import safe_open
 
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import FP4X2
 from atom.models.qwen38.mono.kernels.weights.fp8row import FP8RowWeight
 from atom.models.qwen38.mono.kernels.weights.layer import MXLinear, QuantizedLayer
 
@@ -249,3 +250,129 @@ def own_experts(
         args.w2: t["w2"],
         args.s2: t["w2_scale"],
     }
+
+
+def native_experts(
+    layer, index: int, checkpoint, geo, args
+) -> tuple[dict[str, torch.Tensor] | None, str]:
+    """ATOM's own expert tensors of target layer ``index`` (``layer.mlp.experts``), for Mono to read in place
+    (``ATOM_QWEN38_MONO_NATIVE_EXPERTS``, default on; ``LineMoE`` then plans ATOM's layout) instead of keeping its
+    own ~1.6 GB/layer copy, which the KV pool gets back.
+
+    ATOM's TP1 ``Mxfp4MoEMethod`` on gfx950 holds E + 1 slots (the shared expert fused last), the intermediate
+    unpadded, gate-then-up rows, aiter ``shuffle_weight(layout=(16, 16))`` weights (each 16-row block the same
+    bytes as in the interleaved layout) and ``shuffle_scale`` codes (K / 32 padded to 8). -> (tensors under
+    ``args`` names, "") or (None, why Mono keeps its own copy).
+    """
+    from atom.utils import envs
+
+    if not envs.ATOM_QWEN38_MONO_NATIVE_EXPERTS:
+        return None, "ATOM_QWEN38_MONO_NATIVE_EXPERTS=0"
+    moe = getattr(getattr(layer, "mlp", None), "experts", None)
+    method = getattr(moe, "quant_method", None)
+    if moe is None or method is None:
+        return None, f"layer {index} has no FusedMoE"
+    if type(method).__name__ != "Mxfp4MoEMethod" or getattr(
+        method, "is_gfx1250", False
+    ):
+        return None, f"layer {index} experts run {type(method).__name__}"
+    if getattr(method, "is_guinterleave", False):
+        return None, f"layer {index}: ATOM interleaves gate / up (ATOM_MOE_GU_ITLV)"
+    w13, s13, w2, s2 = (
+        getattr(moe, n, None)
+        for n in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+    )
+    slots, inter, hidden = geo.experts + 1, geo.moe_inter, geo.hidden
+    ks2 = -(-inter // 256) * 256
+    want = {
+        "w13": (slots, 2 * inter, hidden // 2),
+        "w2": (slots, hidden, inter // 2),
+        "s13": (slots * 2 * inter, hidden // 32),
+        "s2": (slots * hidden, ks2 // 32),
+    }
+    got = {
+        n: None if t is None else tuple(t.shape)
+        for n, t in (("w13", w13), ("w2", w2), ("s13", s13), ("s2", s2))
+    }
+    if got != want:
+        return None, f"layer {index}: ATOM's experts are {got}, Mono reads {want}"
+    for t in (w13, s13, w2, s2):
+        if t.element_size() != 1 or not t.is_contiguous():
+            return (
+                None,
+                f"layer {index}: ATOM's experts {t.dtype} contiguous={t.is_contiguous()}",
+            )
+    w13v, w2v = w13.data.view(FP4X2), w2.data.view(FP4X2)
+    w13v.is_shuffled = True
+    w2v.is_shuffled = True
+    return {args.w13: w13v, args.s13: s13.data, args.w2: w2v, args.s2: s2.data}, ""
+
+
+def verify_native_experts(index: int, checkpoint, geo, args, bound) -> None:
+    """``ATOM_QWEN38_MONO_VERIFY_EXPERTS=1``: what ``LineMoE`` loads from ATOM's tensors (``bound``) through the
+    split-layout addressing (``moe._phys``, ``_w_issue``, ``_s_issue``, ``_code``) equals what it loads from Mono's
+    own interleaved copy (``own_experts``), for every used unit, K step and lane of the first and the last slot.
+    """
+    import logging
+
+    ref = own_experts(index, checkpoint, geo, args)
+    slots, inter, hidden = geo.experts + 1, geo.moe_inter, geo.hidden
+    p_ = aiter_moe.padded(inter)
+
+    def units(t, n_stored, k_stored):
+        return t.view(torch.uint8).reshape(
+            slots, n_stored // 16 * (k_stored // 128), 1024
+        )
+
+    def codes(s, n_stored, ks_stored):  # [slots, rg pair, k pair, 64 lanes, 4 bytes]
+        return s.view(torch.uint8).reshape(
+            slots, n_stored // 32, ks_stored // 256, 64, 4
+        )
+
+    for gate_up in (True, False):
+        if gate_up:
+            n, k = 2 * inter, hidden
+            own_ns, own_ks, nat_ns, nat_ks, split = (
+                2 * p_,
+                hidden,
+                2 * inter,
+                hidden,
+                inter,
+            )
+            w_o, s_o, w_n, s_n = (
+                ref[args.w13],
+                ref[args.s13],
+                bound[args.w13],
+                bound[args.s13],
+            )
+        else:
+            n, k = hidden, inter
+            own_ns, own_ks, nat_ns, nat_ks, split = hidden, p_, hidden, inter, 0
+            w_o, s_o, w_n, s_n = (
+                ref[args.w2],
+                ref[args.s2],
+                bound[args.w2],
+                bound[args.s2],
+            )
+        uo, un = units(w_o, own_ns, own_ks), units(w_n, nat_ns, nat_ks)
+        co = codes(s_o, own_ns, -(-own_ks // 256) * 256)
+        cn = codes(s_n, nat_ns, -(-nat_ks // 256) * 256)
+        rg = torch.arange(n // 16, device=uo.device)
+        ph = (rg % 2) * (split // 16) + rg // 2 if split else rg
+        for e in sorted({0, slots - 1}):
+            for st in range(k // 128):
+                a = uo[e, rg * (own_ks // 128) + st]
+                b = un[e, ph * (nat_ks // 128) + st]
+                ca = co[e, rg // 2, st // 2, :, (st % 2) * 2 + rg % 2]
+                cb = cn[e, ph // 2, st // 2, :, (st % 2) * 2 + ph % 2]
+                if not torch.equal(a, b) or not torch.equal(ca, cb):
+                    raise RuntimeError(
+                        f"Qwen mono: layer {index} slot {e} {'gate_up' if gate_up else 'down'} K step {st}: "
+                        "ATOM's experts read through the split layout differ from Mono's own copy"
+                    )
+    del ref
+    torch.cuda.empty_cache()
+    logging.getLogger("atom").info(
+        "Qwen mono: layer %d: ATOM's experts read in place equal Mono's own copy unit for unit",
+        index,
+    )

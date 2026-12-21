@@ -77,6 +77,20 @@ def _deal(
     return [(_gu_lo(t, g, n), _gu_lo(t + 1, g, n), lo[t], lo[t + 1]) for t in range(n)]
 
 
+# Whether ``LineMoE`` plans ATOM's own expert tensors (``weights.native_experts``: intermediate unpadded, gate-then-up
+# halves) or Mono's padded, gate / up interleaved copy (``weights.own_experts``). ``TargetRunner`` sets it from what it
+# bound, before any kernel builds.
+_NATIVE_EXPERTS = [False]
+
+
+def set_native_experts_layout(native: bool) -> None:
+    _NATIVE_EXPERTS[0] = bool(native)
+
+
+def native_experts_layout() -> bool:
+    return _NATIVE_EXPERTS[0]
+
+
 def _gu_waves(chunks: int, utot: int, n_rg: int, ctas: int) -> int:
     """The gate_up unit's K waves: those of the expert-gathered gate_up task this line replaced (the same chains,
     so the same bits): its fewest row groups ``g`` (a multiple of 4) whose ``chunks x utot x n_rg / g`` tasks fit
@@ -203,19 +217,43 @@ class LineMoE(Block):
             padded(geo.inter),
         )
         self.name, self.geo, self.x, self.logits, self.hcw = name, geo, x, logits, hcw
-        self.w13 = M.Experts(
-            args.w13,
-            args.s13,
-            tslots,
-            2 * geo.inter,
-            geo.hidden,
-            2 * p_,
-            geo.hidden,
-            True,
-        )
-        self.w2 = M.Experts(
-            args.w2, args.s2, tslots, geo.hidden, geo.inter, geo.hidden, p_, False
-        )
+        if native_experts_layout():
+            # ATOM's own expert tensors, read in place: intermediate unpadded, gate-then-up halves
+            self.w13 = M.Experts(
+                args.w13,
+                args.s13,
+                tslots,
+                2 * geo.inter,
+                geo.hidden,
+                2 * geo.inter,
+                geo.hidden,
+                True,
+                split=geo.inter,
+            )
+            self.w2 = M.Experts(
+                args.w2,
+                args.s2,
+                tslots,
+                geo.hidden,
+                geo.inter,
+                geo.hidden,
+                geo.inter,
+                False,
+            )
+        else:
+            self.w13 = M.Experts(
+                args.w13,
+                args.s13,
+                tslots,
+                2 * geo.inter,
+                geo.hidden,
+                2 * p_,
+                geo.hidden,
+                True,
+            )
+            self.w2 = M.Experts(
+                args.w2, args.s2, tslots, geo.hidden, geo.inter, geo.hidden, p_, False
+            )
         self.act = Channel(f"{name}.act", slots * geo.inter, Fmt.MXFP8)
         self.ys = Channel(f"{name}.ys", slots * geo.hidden, Fmt.F32)
         self.base, self.cbase = base, base if cbase is None else cbase
@@ -253,7 +291,8 @@ class LineMoE(Block):
 
         def unit(part, e, x, **kw):
             return M._GPlan(name=f"{self.name}.{part}", n=e.n, ek=e.k, k=x.width, x=x.name, tslots=e.slots,
-                            n_stored=e.n_stored, k_stored=e.k_stored, w=e.w, s=e.s, **route, **kw)  # fmt: skip
+                            n_stored=e.n_stored, k_stored=e.k_stored, w=e.w, s=e.s, split=e.split,
+                            **route, **kw)  # fmt: skip
 
         gu = unit(
             "gate_up",
@@ -432,7 +471,9 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
     order = [
         (j, i, gl) for j in range(p.gu_max) for i in range(gu.c) for gl in range(gu.gw)
     ]
-    pair = gu.gw % 2 == 0
+    # one scale dword holds a row-group pair's codes: the gate / up pair when interleaved, two rows
+    # of one half in ATOM's split halves (each logical row group then reads its own dword)
+    pair = gu.gw % 2 == 0 and not gu.split
     dws = {}
 
     def unit(x):
@@ -471,7 +512,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         if x_ + GU_PRE < n_units:
             q.append(unit(x_ + GU_PRE))
         rg = units[j][1] * gu.g + wr * gu.gw + gl
-        ws = M._code(dws[j, i, gl // 2 if pair else gl], rg, st)
+        ws = M._code(dws[j, i, gl // 2 if pair else gl], M._phys(gu, rg), st)
         acc[j, gl] = gemv.mfma_w4a8(acc[j, gl], q[x_], ws, xb, xs)
     rocdl.sched_barrier(0)
     dn = dn_issue() if p.dn_issue == "gu" else None
