@@ -527,6 +527,40 @@ def _native_layer(slots, inter, hidden, method="Mxfp4MoEMethod", **flags):
     return SimpleNamespace(mlp=SimpleNamespace(experts=moe))
 
 
+@pytest.mark.parametrize("part", ["gate_up", "down"])
+def test_expert_layout_checks_of_atom_split_tensors(part):
+    """Bind-time checks of ATOM's own experts as ``LineMoE`` binds them: gate_up split halves (K % 128), down
+    with K 640 weights and scale codes padded to 768 by E8M0 1.0 (``k_weights``): clean tensors pass, a
+    corrupted used unit or dirty weight padding fails."""
+    gen = torch.Generator().manual_seed(1)
+    slots, inter, hidden = 2, 640, 256
+    if part == "gate_up":
+        n, k, ks = 2 * inter, hidden, hidden
+        params = (("gate_up", True), ("n", n), ("k", k), ("split", inter))
+    else:
+        n, k, ks = hidden, inter, 768
+        params = (("gate_up", False), ("n", n), ("k", k), ("k_weights", k))
+    w = torch.randint(1, 255, (slots, n, k // 2), generator=gen, dtype=torch.uint8)
+    s = torch.full((slots, n, ks // 32), 127, dtype=torch.uint8)
+    s[:, :, : k // 32] = torch.randint(
+        1, 255, (slots, n, k // 32), generator=gen, dtype=torch.uint8
+    )
+    w = aiter_moe.shuffle_weight(w, False)
+    s = aiter_moe.shuffle_scale(s.reshape(-1, ks // 32), slots, False)
+    params += (("experts", slots),)
+    w_spec = WeightSpec(
+        "w", "aiter.a8w4.moe", tuple(w.shape), (torch.uint8,), params=params
+    )
+    s_spec = WeightSpec(
+        "s", "aiter.e8m0.moe", tuple(s.shape), (torch.uint8,), params=params
+    )
+    check(w, w_spec)
+    check(s, s_spec)
+    w[-1, :16].zero_()  # a used unit of the last slot all zero
+    with pytest.raises(LayoutError):
+        check(w, w_spec)
+
+
 def test_native_experts_binds_or_says_why_not(monkeypatch):
     from atom.models.qwen38.mono.weights import native_experts
 

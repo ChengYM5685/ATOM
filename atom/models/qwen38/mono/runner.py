@@ -44,6 +44,7 @@ from atom.models.qwen38.mono.weights import (
     own_experts,
     verify_native_experts,
 )
+from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
@@ -339,7 +340,7 @@ class TargetRunner:
                         else native_experts(layers[i], i, checkpoint, geo, MoEArgs())
                     )
                     if experts is None:
-                        raise RuntimeError(
+                        raise MonoUnsupported(
                             f"Qwen mono: layer 0's experts are read in place but {why}"
                         )
                     if envs.ATOM_QWEN38_MONO_VERIFY_EXPERTS and i in (
