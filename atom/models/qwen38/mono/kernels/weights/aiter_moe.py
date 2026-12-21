@@ -38,6 +38,13 @@ PAD_ALIGN = 256  # Atom pads the intermediate (and hidden) to a multiple of 256
 FP4X2 = getattr(torch, "float4_e2m1fn_x2", torch.uint8)
 
 
+def split_row_group(rg, split: int):
+    """The stored row group of logical row group ``rg`` (gate / up interleaved: ``2 j + half``) in ATOM's own
+    gate-then-up halves of ``split`` rows each: ``half x split / 16 + j``. Ints, tensors or traced values.
+    """
+    return (rg % 2) * (split // 16) + rg // 2
+
+
 def padded(n: int) -> int:
     return -(-n // PAD_ALIGN) * PAD_ALIGN
 

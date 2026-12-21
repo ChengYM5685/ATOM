@@ -25,8 +25,10 @@ state is written.
 | Draft head | 1 row: W4 global-certificate screen; 2 / 4 rows: batched W4 screen; 3 rows and others: Native argmax (all return the BF16 head's argmax) |
 | More than 4 requests, prefill, mixed steps | Native target; fallback draft (fused QSA attention, Native BF16 MLP) |
 
-Mono keeps its own padded, interleaved A8W4 copy of every target layer's experts (~1.5 GB a layer) next to
-ATOM's A4W4 tensors, and the BF16 PLE n-gram table in page-locked host memory, read over UVA (`ple.py`; the same
+Mono reads ATOM's own MXFP4 expert tensors in place (`weights.native_experts`). It keeps its own padded,
+interleaved A8W4 copy of every target layer's experts (~1.6 GB a layer) only with
+`ATOM_QWEN38_MONO_NATIVE_EXPERTS=0`, or when ATOM's tensors are not in that layout (the startup log says why).
+It keeps the BF16 PLE n-gram table in page-locked host memory, read over UVA (`ple.py`; the same
 mechanism as #2771, which replaces it once merged): without it the table's ~95 GB of HBM leaves no room for the
 per-request state at `--max-num-seqs 160`.
 

@@ -70,6 +70,7 @@ from atom.models.qwen38.mono.kernels.device.ops import (
 from atom.models.qwen38.mono.kernels.geometry import MoEGeometry
 from atom.models.qwen38.mono.kernels.program import PlanError, Region, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import split_row_group
 
 WAVES = MI355X.waves
 THREADS = MI355X.threads
@@ -83,9 +84,12 @@ INT_MIN = -(2**31)
 @dataclass(frozen=True)
 class Experts:
     """Expert weights in aiter's A8W4 MoE layout, read in place: ``w`` [slots, n_stored,
-    k_stored / 2] (fp4x2) and ``s`` [slots * n_stored, k_stored / 32] (E8M0) pointer-table args.
-    ``n`` x ``k`` is the used weight of an expert (``gate_up``: 2 x inter rows, gate / up
-    interleaved per 16-row block; the padding is zero and never read)."""
+    k_stored / 2] (fp4x2) and ``s`` [slots * n_stored, ks_stored / 32] (E8M0) pointer-table args
+    (``ks_stored``: ``k_stored`` rounded up to 256). ``n`` x ``k`` is the used weight of an expert.
+    ``gate_up``: 2 x inter rows, either gate / up interleaved per 16-row block (``split`` 0, Mono's
+    own padded copy; the padding is zero and never read) or ATOM's own gate-then-up halves of
+    ``split`` rows each (``split_row_group`` maps a logical row group to its stored one).
+    """
 
     w: str
     s: str
@@ -534,7 +538,7 @@ def _phys(p, rg):
     """
     if not getattr(p, "split", 0):
         return rg
-    return (rg % 2) * (p.split // 16) + rg // 2
+    return split_row_group(rg, p.split)
 
 
 def _w_issue(p, r_w, e, rg, st, lane, valid, cm=gemv.CM_NT):

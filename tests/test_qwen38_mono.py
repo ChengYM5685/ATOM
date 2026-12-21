@@ -433,6 +433,123 @@ def test_expert_layout_checks_reject_dirty_padding(gate_up):
         check(scales, scale_spec)
 
 
+def _codes(
+    s, slots, n_stored, ks_stored
+):  # [slot, row-group pair, K-step pair, 64 lanes, 4 bytes]
+    return s.view(torch.uint8).reshape(slots, n_stored // 32, ks_stored // 256, 64, 4)
+
+
+def _units(w, slots, n_stored, k_stored):  # [slot, 16 x 128 unit, 1024 bytes]
+    return w.view(torch.uint8).reshape(slots, n_stored // 16 * (k_stored // 128), 1024)
+
+
+def test_atom_split_experts_hold_the_interleaved_units():
+    """ATOM's own experts (intermediate unpadded, gate-then-up halves, plain 16-row shuffle, scale K padded to
+    256 with E8M0 1.0), read through ``split_row_group`` and the padded scale K, give every used weight unit and
+    scale code of Mono's own padded, gate / up interleaved copy."""
+    gen = torch.Generator().manual_seed(0)
+    slots, inter, hidden = 2, 640, 256
+    p_ = aiter_moe.padded(inter)
+
+    def rnd(*shape):
+        return torch.randint(1, 255, shape, generator=gen, dtype=torch.uint8)
+
+    gate, up, down = (
+        rnd(slots, inter, hidden // 2),
+        rnd(slots, inter, hidden // 2),
+        rnd(slots, hidden, inter // 2),
+    )
+    gs, us, ds = (
+        rnd(slots, inter, hidden // 32),
+        rnd(slots, inter, hidden // 32),
+        rnd(slots, hidden, inter // 32),
+    )
+    # Mono's own copy
+    w13 = torch.zeros(slots, 2 * p_, hidden // 2, dtype=torch.uint8)
+    s13 = torch.zeros(slots, 2 * p_, hidden // 32, dtype=torch.uint8)
+    w13[:, :inter], w13[:, p_ : p_ + inter] = gate, up
+    s13[:, :inter], s13[:, p_ : p_ + inter] = gs, us
+    w2 = torch.zeros(slots, hidden, p_ // 2, dtype=torch.uint8)
+    s2 = torch.zeros(slots, hidden, p_ // 32, dtype=torch.uint8)
+    w2[:, :, : inter // 2], s2[:, :, : inter // 32] = down, ds
+    own = {
+        "w13": aiter_moe.shuffle_weight(w13, True),
+        "s13": aiter_moe.shuffle_scale(s13.reshape(-1, hidden // 32), slots, True),
+        "w2": aiter_moe.shuffle_weight(w2, False),
+        "s2": aiter_moe.shuffle_scale(s2.reshape(-1, p_ // 32), slots, False),
+    }
+    # ATOM's own tensors
+    ks2 = -(-inter // 256) * 256
+    n_s2 = torch.full((slots, hidden, ks2 // 32), 127, dtype=torch.uint8)
+    n_s2[:, :, : inter // 32] = ds
+    nat = {
+        "w13": aiter_moe.shuffle_weight(torch.cat((gate, up), 1), False),
+        "s13": aiter_moe.shuffle_scale(
+            torch.cat((gs, us), 1).reshape(-1, hidden // 32), slots, False
+        ),
+        "w2": aiter_moe.shuffle_weight(down, False),
+        "s2": aiter_moe.shuffle_scale(n_s2.reshape(-1, ks2 // 32), slots, False),
+    }
+    for part, n, k, own_k, nat_k, split in (
+        ("13", 2 * inter, hidden, hidden, hidden, inter),
+        ("2", hidden, inter, p_, inter, 0),
+    ):
+        own_n = 2 * p_ if split else hidden
+        uo, un = _units(own["w" + part], slots, own_n, own_k), _units(
+            nat["w" + part], slots, n, nat_k
+        )
+        co = _codes(own["s" + part], slots, own_n, -(-own_k // 256) * 256)
+        cn = _codes(nat["s" + part], slots, n, -(-nat_k // 256) * 256)
+        for rg in range(n // 16):
+            ph = aiter_moe.split_row_group(rg, split) if split else rg
+            for st in range(k // 128):
+                assert torch.equal(
+                    uo[:, rg * (own_k // 128) + st], un[:, ph * (nat_k // 128) + st]
+                ), (part, rg, st)
+                assert torch.equal(
+                    co[:, rg // 2, st // 2, :, (st % 2) * 2 + rg % 2],
+                    cn[:, ph // 2, st // 2, :, (st % 2) * 2 + ph % 2],
+                ), (part, rg, st)
+
+
+def _native_layer(slots, inter, hidden, method="Mxfp4MoEMethod", **flags):
+    cls = type(method, (), {"is_gfx1250": False, "is_guinterleave": False, **flags})
+    ks2 = -(-inter // 256) * 256
+    moe = SimpleNamespace(
+        quant_method=cls(),
+        w13_weight=torch.zeros(slots, 2 * inter, hidden // 2, dtype=torch.uint8),
+        w13_weight_scale=torch.zeros(
+            slots * 2 * inter, hidden // 32, dtype=torch.uint8
+        ),
+        w2_weight=torch.zeros(slots, hidden, inter // 2, dtype=torch.uint8),
+        w2_weight_scale=torch.zeros(slots * hidden, ks2 // 32, dtype=torch.uint8),
+    )
+    return SimpleNamespace(mlp=SimpleNamespace(experts=moe))
+
+
+def test_native_experts_binds_or_says_why_not(monkeypatch):
+    from atom.models.qwen38.mono.weights import native_experts
+
+    geo = SimpleNamespace(experts=3, moe_inter=640, hidden=256)
+    args = SimpleNamespace(w13="w13", s13="s13", w2="w2", s2="s2")
+    monkeypatch.setenv("ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1")
+    bound, why = native_experts(_native_layer(4, 640, 256), 0, None, geo, args)
+    assert why == "" and set(bound) == {"w13", "s13", "w2", "s2"}
+    assert bound["w13"].is_shuffled and bound["w2"].is_shuffled
+    refused = {
+        "no FusedMoE": SimpleNamespace(mlp=SimpleNamespace()),
+        "Fp8MoEMethod": _native_layer(4, 640, 256, method="Fp8MoEMethod"),
+        "ATOM_MOE_GU_ITLV": _native_layer(4, 640, 256, is_guinterleave=True),
+        "Mono reads": _native_layer(4, 768, 256),
+    }
+    for reason, layer in refused.items():
+        bound, why = native_experts(layer, 0, None, geo, args)
+        assert bound is None and reason in why, (reason, why)
+    monkeypatch.setenv("ATOM_QWEN38_MONO_NATIVE_EXPERTS", "0")
+    bound, why = native_experts(_native_layer(4, 640, 256), 0, None, geo, args)
+    assert bound is None and "=0" in why
+
+
 # ------------------------------------------------------------------ the fallback draft's QSA attention path
 
 

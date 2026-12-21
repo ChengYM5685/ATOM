@@ -358,7 +358,7 @@ def verify_native_experts(index: int, checkpoint, geo, args, bound) -> None:
         co = codes(s_o, own_ns, -(-own_ks // 256) * 256)
         cn = codes(s_n, nat_ns, -(-nat_ks // 256) * 256)
         rg = torch.arange(n // 16, device=uo.device)
-        ph = (rg % 2) * (split // 16) + rg // 2 if split else rg
+        ph = aiter_moe.split_row_group(rg, split) if split else rg
         for e in sorted({0, slots - 1}):
             for st in range(k // 128):
                 a = uo[e, rg * (own_ks // 128) + st]
