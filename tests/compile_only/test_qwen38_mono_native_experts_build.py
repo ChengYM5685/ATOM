@@ -29,7 +29,9 @@ _CPU_AOT_SPILLS = {4}
 
 
 def _build(batch, native, monkeypatch):
-    monkeypatch.setattr(moe_line, "_NATIVE_EXPERTS", [native])
+    # (a fresh flag the test restores; set through the setter ``TargetRunner`` calls)
+    monkeypatch.setattr(moe_line, "_NATIVE_EXPERTS", [False])
+    moe_line.set_native_experts_layout(native)
     blocks, prog = recipe.compose_layer(
         "delta", Scenario(batch, SPEC), geo=G, table_width=4096, family=QUARK, replay=16
     )
