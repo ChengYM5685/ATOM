@@ -637,8 +637,8 @@ def _atom_layer(moe_mod, cls=None, inter=640, **flags):
     return SimpleNamespace(mlp=SimpleNamespace(experts=moe))
 
 
-def _unshuffled(layer):
-    del layer.mlp.experts.w13_weight.is_shuffled
+def _unshuffled(layer, weight):
+    delattr(getattr(layer.mlp.experts, weight), "is_shuffled")
     return layer
 
 
@@ -668,14 +668,15 @@ def test_native_experts_binds_atoms_mxfp4_method_tensors(moe_mod, monkeypatch):
     assert bound["s2"].data_ptr() == moe.w2_weight_scale.data_ptr()
 
 
-# one case per refusal clause of ``native_experts``, in its order
+# one case per refusal clause of ``native_experts``, in its order (``why`` names the part before any ``:``)
 _REFUSED = {
     "=0": None,
     "MegaMxfp4MoEMethod": lambda mod: _atom_layer(mod, cls=mod.MegaMxfp4MoEMethod),
     "is_gfx1250": lambda mod: _atom_layer(mod, is_gfx1250=True),
     "is_guinterleave": lambda mod: _atom_layer(mod, is_guinterleave=True),
     "use_triton": lambda mod: _atom_layer(mod, use_triton=True),
-    "not shuffled": lambda mod: _unshuffled(_atom_layer(mod)),
+    "not shuffled:w13": lambda mod: _unshuffled(_atom_layer(mod), "w13_weight"),
+    "not shuffled:w2": lambda mod: _unshuffled(_atom_layer(mod), "w2_weight"),
     "Mono reads": lambda mod: _atom_layer(mod, inter=768),
     "not bytes": lambda mod: _bf16_scales(_atom_layer(mod)),
     "not contiguous": lambda mod: _strided_scales(_atom_layer(mod)),
@@ -694,7 +695,7 @@ def test_native_experts_refuses_each_layout_it_cannot_read(
     make = _REFUSED[reason]
     layer = _atom_layer(moe_mod) if make is None else make(moe_mod)
     bound, why = native_experts(layer, 0, None, _GEO, _ARGS)
-    assert bound is None and reason in why, why
+    assert bound is None and reason.split(":")[0] in why, why
 
 
 # ------------------------------------------------------------------ the fallback draft's QSA attention path

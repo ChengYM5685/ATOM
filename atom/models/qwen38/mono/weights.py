@@ -405,10 +405,11 @@ def native_experts(
 
     Read only from ATOM's ``Mxfp4MoEMethod`` itself (not a subclass: ``MegaMxfp4MoEMethod`` releases these tensors)
     on its FlyDSL fused_moe path: not gfx1250, gate / up not interleaved (``is_guinterleave``), not the Triton layout
-    (``use_triton``), the weights shuffled (``w13_weight.is_shuffled``). It then holds E + 1 slots (the shared expert
-    fused last), the intermediate unpadded, gate-then-up rows, aiter ``shuffle_weight(layout=(16, 16))`` weights (each
-    16-row block the same bytes as in the interleaved layout) and ``shuffle_scale`` codes (K / 32 padded to 8):
-    ``aiter_moe.expert_address``. -> (tensors under ``args`` names, "") or (None, why Mono keeps its own copy).
+    (``use_triton``), both weights shuffled (``w13_weight`` / ``w2_weight.is_shuffled``). It then holds E + 1 slots
+    (the shared expert fused last), the intermediate unpadded, gate-then-up rows, aiter
+    ``shuffle_weight(layout=(16, 16))`` weights (each 16-row block the same bytes as in the interleaved layout) and
+    ``shuffle_scale`` codes (K / 32 padded to 8): ``aiter_moe.expert_address``. -> (tensors under ``args`` names, "")
+    or (None, why Mono keeps its own copy).
     """
     from atom.model_ops.moe import Mxfp4MoEMethod
     from atom.utils import envs

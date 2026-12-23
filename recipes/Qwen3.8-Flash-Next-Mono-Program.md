@@ -28,7 +28,8 @@ state is written.
 
 On the Quark checkpoint Mono reads ATOM's own MXFP4 expert tensors in place (`weights.native_experts`). It keeps
 its own padded, interleaved A8W4 copy of every target layer's experts (~1.6 GB a layer) only with
-`ATOM_QWEN38_MONO_NATIVE_EXPERTS=0`, or when ATOM's tensors are not in that layout (the startup log says why). On
+`ATOM_QWEN38_MONO_NATIVE_EXPERTS=0`, or when layer 0's tensors are not in that layout (the startup log says why);
+when a later layer's are not, Mono is turned off for the deployment (`MonoUnsupported`; it serves Native). On
 the block-FP8 checkpoint it reads ATOM's own shuffled block-FP8 expert tensors in place (aiter's `(16, 16)` shuffle
 is the MXFP8 unit layout the programs read), extended by one slot for the BF16 shared expert quantized to 128 x 128
 block FP8 (~5 MB a layer). It keeps the BF16 PLE n-gram table in page-locked host memory, read over UVA (`ple.py`;

@@ -103,7 +103,7 @@ class Experts:
     - ``MXFP4``: aiter's A8W4 MoE layout, ``w`` [slots, n_stored, k_stored / 2] (fp4x2) and ``s`` [slots * n_stored,
       ks_stored / 32] (E8M0; ``ks_stored``: ``k_stored`` rounded up to 256); gate_up either gate / up interleaved per
       16-row block (``split`` 0, Mono's own padded copy) or ATOM's own gate-then-up halves of ``split`` rows each
-      (``_phys_rg`` maps a unit's row group to its stored one);
+      (``aiter_moe.expert_address`` maps a unit's row group to its stored one);
     - ``FP8BLK``: ATOM's block-FP8 experts (``Fp8MoEMethod`` per_1x128), ``w`` [slots, n_stored, k_stored] E4M3 in
       aiter's ``shuffle_weight(layout=(16, 16))`` (a 16 x 128 unit is 2 KiB, two 1 KiB halves of K 64: ``gemv``'s
       MXFP8 A-operand units, read unchanged) and ``s`` [slots, n_stored / 128, k_stored / 128] fp32 (row-major); gate
@@ -312,10 +312,6 @@ class _GPlan:
         if self.fp8:
             return (self.n_stored // BLK) * (self.k_stored // BLK) * 4
         return self.n_stored * self.ks_stored // 32
-
-    @property
-    def spairs(self):  # stored K-step pairs of the scale codes
-        return self.ks_stored // 256
 
     @property
     def steps(self):  # stored K steps of an expert
@@ -600,8 +596,9 @@ def _tensor_rsrc(k, p):
 
 
 def _phys_rg(p, rg):
-    """The stored row group of the unit's row group ``rg``: itself when gate / up are interleaved per 16-row block;
-    in gate-then-up halves (``p.gu_sep``: FP8BLK gate_up, or ATOM's own MXFP4 tensors) the units interleave them
+    """FP8BLK's block scales (``_bs_issue``; MXFP4 addresses go through ``aiter_moe.expert_address``): the stored
+    row group of the unit's row group ``rg``: itself when gate / up are interleaved per 16-row block; in gate-then-up
+    halves (``p.gu_sep``: FP8BLK gate_up) the units interleave them
     (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``split_row_group(rg, n_stored / 2)``. Ints, tensors or
     traced values.
     """
