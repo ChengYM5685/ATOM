@@ -477,7 +477,10 @@ def _held(m, slots, inter, hidden, atom):
     """
     (g, gs), (u, us), (d, ds) = m["gate"], m["up"], m["down"]
     if not atom:
-        mx = [MXLinear(w.reshape(-1, w.shape[-1]), s.reshape(-1, s.shape[-1])) for w, s in m.values()]  # fmt: skip
+        mx = [
+            MXLinear(w.reshape(-1, w.shape[-1]), s.reshape(-1, s.shape[-1]))
+            for w, s in m.values()
+        ]
         t = aiter_moe.atom_experts(*mx, slots, None)
         p_ = aiter_moe.padded(inter)
         return {

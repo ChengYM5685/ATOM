@@ -7,7 +7,10 @@ verify batch through the startup resource gate, with no more VGPR spill or scrat
 copy, and binds the experts in ATOM's layout. Compiles on CPU (gfx950 AOT); the addressing the kernel reads them
 through (``aiter_moe.expert_address``) is tested on CPU in tests/test_qwen38_mono.py."""
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from atom.models.qwen38.mono.config import BATCHES, SPEC
 from atom.models.qwen38.mono.families import QUARK
@@ -72,3 +75,47 @@ def test_atoms_own_experts_build_with_no_more_spill_than_the_copy(
     for line in lines:
         assert line.w13.split == G.moe.inter and line.w13.n_stored == 2 * G.moe.inter
         assert not line.w2.split and line.w2.k_stored == G.moe.inter
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_kernels_compose_every_program_for_their_expert_format(
+    native, tmp_path, monkeypatch
+):
+    # the real ``Kernels.kernel``, the one the runner's programs come from (the runner wiring tests stand in for
+    # ``Kernels``): its expert format must reach ``compose_layer``, else the in-place experts are bound to programs
+    # planned for Mono's padded, interleaved copy
+    from atom.models.qwen38.mono import runner
+
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(dual, "available", lambda device=None: True)
+    composed = []
+
+    class LayerKernel:  # (no launch: the composed blocks only)
+        def __init__(self, program, blocks):
+            composed.append(blocks)
+            self.kernel = SimpleNamespace(buffers=lambda device: None)
+
+    monkeypatch.setattr(runner, "LayerKernel", LayerKernel)
+    # (no device here: nothing captures)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    kernels = runner.Kernels(
+        "Qwen mono",
+        ("delta",),
+        G,
+        device="cpu",
+        replay=16,
+        family=QUARK,
+        experts=MXFP4_ATOM if native else MXFP4,
+    )
+    kernels.kernel("delta", BATCHES[0], SPEC, 4096)
+    (blocks,) = composed
+    lines = [b for b in blocks if isinstance(b, moe_line.LineMoE)]
+    assert lines
+    for line in lines:
+        if native:
+            assert (
+                line.w13.split == G.moe.inter and line.w13.n_stored == 2 * G.moe.inter
+            )
+            assert line.w2.k_stored == G.moe.inter
+        else:
+            assert not line.w13.split and line.w13.n_stored > 2 * G.moe.inter
