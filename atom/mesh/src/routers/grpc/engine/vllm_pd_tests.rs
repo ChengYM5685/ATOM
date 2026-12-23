@@ -1229,7 +1229,7 @@ async fn pull_after_prefill_counts_decode_unsent_until_its_leg_is_sent() {
 mod late_bind {
     use super::*;
     use crate::config::types::AtomPdRankMappingPolicy;
-    use crate::core::WorkerRegistry;
+    use crate::core::{DPAwareWorkerBuilder, WorkerRegistry};
     use crate::policies::{CacheLease, LateDecodeBinder};
     use crate::routers::grpc::engine::atom::pair::AtomPairs;
 
