@@ -8,9 +8,11 @@ BF16 -> the tensor. ATOM quantizes the target's attention and GDN projections on
 ``aiter.get_hip_quant``; the indexer projection and ``mtp.*`` stay BF16): ``load_layer`` does the same (``_ptpc_fp8``),
 bit for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as GDNCore's bf16 b / a (``gdn_ba``): ``bf16(E4M3 x
 scale)`` where ATOM runs them FP8, as stored where it keeps them BF16 (the block-FP8 checkpoint).
-The PLE layer is loaded as a delta layer: its PLE block runs Native. Target experts: ``own_experts`` builds Mono's
-A8W4 copy for the Quark checkpoint (ATOM's TP1 A4W4 tensors keep the intermediate unpadded); for the block-FP8 one
-``fp8_experts_in_place`` binds ATOM's own tensors, plus the shared expert as one more block-FP8 slot.
+The PLE layer is loaded as a delta layer: its PLE block runs Native. Target experts: for the Quark checkpoint
+``native_experts`` binds ATOM's own MXFP4 tensors in place (intermediate unpadded, gate-then-up halves);
+``own_experts`` builds Mono's padded, interleaved A8W4 copy only with ``ATOM_QWEN38_MONO_NATIVE_EXPERTS=0`` or when
+layer 0's tensors are out of that layout. For the block-FP8 one ``fp8_experts_in_place`` binds ATOM's own tensors,
+plus the shared expert as one more block-FP8 slot.
 """
 
 from functools import lru_cache
@@ -219,8 +221,8 @@ def load_layer(
     shared_expert: bool = True,
 ) -> QuantizedLayer:
     """Layer ``index`` as stored, as a ``kind`` layer ("delta" | "qsa" | "mtp"); ``experts=False`` leaves the routed
-    experts out (the target binds Mono's own copies, ``own_experts``, or ATOM's block-FP8 tensors in place,
-    ``fp8_experts_in_place``). Block-FP8 experts (the drafter's, in the block-FP8 checkpoint) are dequantized to BF16
+    experts out (the target binds ATOM's MXFP4 tensors in place, ``native_experts``, or Mono's own copies,
+    ``own_experts``, or ATOM's block-FP8 tensors in place, ``fp8_experts_in_place``). Block-FP8 experts (the drafter's, in the block-FP8 checkpoint) are dequantized to BF16
     (``dequant_block_fp8``), the drafter's BF16 expert path. ``ba_ptpc`` False keeps BF16 GDN b / a as stored (the
     block-FP8 checkpoint: ATOM keeps them at source precision under online PTPC). ``shared_expert=False`` leaves the
     shared expert's linears out (the block-FP8 target: ``fp8_experts_in_place`` makes it a slot of the experts).
