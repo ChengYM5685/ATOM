@@ -919,13 +919,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1"
     )
     == "1",
-    # Startup check of the above: the first and the last layer's experts, read
-    # through Mono's addressing, equal Mono's own copy unit for unit (builds
-    # that copy once per checked layer).
-    "ATOM_QWEN38_MONO_VERIFY_EXPERTS": lambda: os.getenv(
-        "ATOM_QWEN38_MONO_VERIFY_EXPERTS", "0"
-    )
-    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

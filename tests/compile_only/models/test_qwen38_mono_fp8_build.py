@@ -17,6 +17,7 @@ import torch
 from atom.models.qwen38.mono.config import BATCHES, SPEC
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels import dual, recipe
+from atom.models.qwen38.mono.kernels.blocks.moe import FP8BLK, MXFP4, MXFP4_ATOM
 from atom.models.qwen38.mono.kernels.compile import (
     ResourceError,
     compile_traced,
@@ -85,22 +86,22 @@ class _Wiring:
 
     WIDTH = 4096  # block-table entries: max_model_len 262144 on 64-token pages
 
-    def __init__(self, monkeypatch, family, fused_shared=False, native=False):
+    def __init__(self, monkeypatch, family, fused_shared=False, native=()):
+        """``native``: the layers whose experts ``native_experts`` finds in ATOM's MXFP4 layout."""
         from atom.models.qwen38.mono import runner
-        from atom.models.qwen38.mono.kernels.blocks import moe_line
 
         self.events, self.loads, self.layouts = [], [], []
         wiring = self
-        monkeypatch.setattr(moe_line, "_NATIVE_EXPERTS", [False])
 
         class Kernels:
-            def __init__(self, name, kinds, geo, replay=0, family=QUARK):
+            def __init__(self, name, kinds, geo, replay=0, family=QUARK, experts=None):
                 self.family, self.io, self.served = family, set(), set()
+                self.experts = recipe.experts_fmt(family, experts)
 
             def build(self, batch, spec, width):
                 wiring.events.append(("build", batch, spec, width))
-                # the expert layout ``LineMoE`` plans when this shape's programs are composed
-                wiring.layouts.append(moe_line.native_experts_layout())
+                # the expert format this shape's programs are composed for (``compose_layer(experts=)``)
+                wiring.layouts.append(self.experts)
                 self.served.add((batch, spec, width))
 
             def kernel(self, kind, batch, spec, width):
@@ -132,7 +133,9 @@ class _Wiring:
 
         def native_experts(layer, index, checkpoint, geo, args):
             self.events.append(("native_experts", index))
-            return ({"w13": index}, "") if native else (None, "not in layout")
+            if index in native:
+                return {"w13": index}, ""
+            return None, f"layer {index} not in layout"
 
         monkeypatch.setattr(runner, "Kernels", Kernels)
         monkeypatch.setattr(runner, "Layer", Layer)
@@ -206,13 +209,14 @@ def test_the_quark_runner_keeps_mains_wiring(monkeypatch):
     assert not [e for e in w.events if e[0] in ("fp8_experts_in_place", "bind")]
     # layer 0 out of ATOM's layout: every program plans Mono's own padded copy
     assert [e for e in w.events if e[0] == "native_experts"] == [("native_experts", 0)]
-    assert w.layouts == [False] * len(BATCHES)
+    assert w.runner.kernels.experts == MXFP4
+    assert w.layouts == [MXFP4] * len(BATCHES)
 
 
 def test_the_quark_runner_reads_atoms_experts_in_place_with_matching_programs(
     monkeypatch,
 ):
-    w = _Wiring(monkeypatch, QUARK, native=True)
+    w = _Wiring(monkeypatch, QUARK, native=range(4))
     n = len(w.layers)
     assert [e for e in w.events if e[0] == "native_experts"] == [
         ("native_experts", i) for i in range(n)
@@ -221,14 +225,32 @@ def test_the_quark_runner_reads_atoms_experts_in_place_with_matching_programs(
     assert [layer.experts for layer in w.runner.layers] == [
         {"w13": i} for i in range(n)
     ]
-    # every served shape is composed for ATOM's split, unpadded layout (``LineMoE``)
-    assert w.layouts == [True] * len(BATCHES)
+    # the kernels carry ATOM's split, unpadded layout, and every served shape is composed for it (``LineMoE``)
+    assert w.runner.kernels.experts == MXFP4_ATOM
+    assert w.layouts == [MXFP4_ATOM] * len(BATCHES)
+
+
+def test_a_later_layer_out_of_atoms_layout_turns_mono_off(monkeypatch):
+    # layer 0 read in place, layer 2 not: one layout per program, so Mono refuses the deployment
+    with pytest.raises(MonoUnsupported, match="layer 2 not in layout"):
+        _Wiring(monkeypatch, QUARK, native=(0, 1, 3))
 
 
 def test_the_block_fp8_runner_never_plans_the_mxfp4_split_layout(monkeypatch):
-    w = _Wiring(monkeypatch, FP8BLOCK, native=True)
+    w = _Wiring(monkeypatch, FP8BLOCK, native=range(4))
     assert not [e for e in w.events if e[0] == "native_experts"]
-    assert w.layouts == [False] * len(BATCHES)
+    assert w.layouts == [FP8BLK] * len(BATCHES)
+
+
+@pytest.mark.parametrize("family", [QUARK, FP8BLOCK])
+def test_kernels_built_outside_the_runner_plan_the_familys_default_experts(family):
+    # (``Kernels`` holds the format it is built with: nothing set by an earlier runner reaches it)
+    from atom.models.qwen38.mono import runner
+
+    kernels = runner.Kernels("Qwen mono", ("delta",), G, family=family)
+    assert kernels.experts == (FP8BLK if family == FP8BLOCK else MXFP4)
+    with pytest.raises(ValueError, match="expert format"):
+        runner.Kernels("Qwen mono", ("delta",), G, family=FP8BLOCK, experts=MXFP4_ATOM)
 
 
 def test_a_fused_shared_expert_is_refused_on_the_block_fp8_checkpoint(monkeypatch):

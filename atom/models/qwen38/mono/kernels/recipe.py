@@ -116,16 +116,29 @@ def _hc_in(which: str, src, ch: Channels, geo: Geometry, knobs: dict) -> HCIn:
     return HCIn(name, src, geo.hc, out, inj, hc_names(which), bf16_out=bf, **kw)
 
 
-def _experts_fmt(family: str) -> str:
+def experts_fmt(family: str, experts: str | None = None) -> str:
+    """The target experts' format (``moe.MXFP4`` / ``MXFP4_ATOM`` / ``FP8BLK``) of ``family``'s programs: ``experts``
+    if given (one the family's experts can be held in), else the family's default (Quark: Mono's own copy).
+    """
     from atom.models.qwen38.mono.kernels.blocks import moe
 
-    return moe.FP8BLK if family == FP8BLOCK else moe.MXFP4
+    allowed = (moe.FP8BLK,) if family == FP8BLOCK else (moe.MXFP4, moe.MXFP4_ATOM)
+    if experts is None:
+        return allowed[0]
+    if experts not in allowed:
+        raise ValueError(
+            f"Qwen Mono {family}: expert format {experts!r} not in {allowed}"
+        )
+    return experts
 
 
-def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK) -> list:
+def mlp_blocks(
+    ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK, experts=None
+) -> list:
     """The MLP half: h1 -> the MLP HC -> MoE (router, gathered gate_up with the fused shared
     expert, gathered down + weighted combine into the streams) -> ``h_out``. The router's select
-    stage is left out (the gathered stages select from its partials). ``family``: the experts' format.
+    stage is left out (the gathered stages select from its partials). ``family`` / ``experts``: the experts' format
+    (``experts_fmt``).
     """
     moe_knobs = dict(knobs.get("moe", {}))
     moe_knobs["router"] = {"select": False, **moe_knobs.get("router", {})}
@@ -138,13 +151,17 @@ def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK) ->
         combine,
         knobs=moe_knobs,
         base=knobs.get("moe_base", 0),
-        wfmt=_experts_fmt(family),
+        wfmt=experts_fmt(family, experts),
     )
     return [_hc_in("mlp", ch.h1, ch, geo, knobs)] + moe
 
 
 def delta_blocks(
-    geo: Geometry = G, knobs: dict | None = None, replay: int = 0, family: str = QUARK
+    geo: Geometry = G,
+    knobs: dict | None = None,
+    replay: int = 0,
+    family: str = QUARK,
+    experts: str | None = None,
 ) -> list:
     """GDN and MoE (after Native PLE on the PLE layer). ``replay``: the ReplaySSM record capacity (0: classic
     verify)."""
@@ -177,7 +194,7 @@ def delta_blocks(
             HCWrite(geo.hc_count, ch.inj_a, publish=ch.h1, arg="h_in"),
             **_fp8(knobs.get("out_proj", {})),
         ),
-    ] + mlp_blocks(ch, geo, knobs, family)
+    ] + mlp_blocks(ch, geo, knobs, family, experts)
 
 
 def qsa_blocks(
@@ -185,6 +202,7 @@ def qsa_blocks(
     knobs: dict | None = None,
     table_width: int = 2048,
     family: str = QUARK,
+    experts: str | None = None,
 ) -> list:
     """A QSA (sparse attention + MoE) layer; ``table_width``: block-table entries per request (the context bucket).
     q / k / v are the FP8 rows Linear (``qkv``); ATOM keeps ``indexer.index_qk_proj`` bf16 (its online PTPC excludes
@@ -250,7 +268,7 @@ def qsa_blocks(
             HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1),
             **_fp8(knobs.get("o_proj", {})),
         ),
-    ] + mlp_blocks(ch, geo, knobs, family)
+    ] + mlp_blocks(ch, geo, knobs, family, experts)
 
 
 def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: int = 2048, batch: int = 1,
@@ -380,11 +398,13 @@ def compose_layer(
     table_width: int = 2048,
     family: str = QUARK,
     replay: int = 0,
+    experts: str | None = None,
 ):
     """The one way to build a Flash layer program: the recipe of ``kind`` ("delta" | "qsa" | "mtp": the drafter's,
     named as the qsa program) with the scenario's schedule (``schedules.KNOBS``) -> (blocks, Program).
     ``table_width``: QSA's block-table bucket; ``family``: the checkpoint family (``FAMILIES``: the experts' format;
-    the drafter's layer is BF16 in both); ``replay``: the GDN verify's ReplaySSM record capacity (0: classic).
+    the drafter's layer is BF16 in both); ``replay``: the GDN verify's ReplaySSM record capacity (0: classic);
+    ``experts``: the target experts' format where the family holds more than one (``experts_fmt``; None: its default).
     """
     from atom.models.qwen38.mono.kernels import schedules
     from atom.models.qwen38.mono.kernels.blocks.prefetch import Prefetch
@@ -403,9 +423,9 @@ def compose_layer(
     if mtp:
         blocks = mtp_bf16_blocks(geo, knobs, table_width, batch=sc.batch, spec=sc.spec)
     elif kind == "qsa":
-        blocks = qsa_blocks(geo, knobs, table_width, family)
+        blocks = qsa_blocks(geo, knobs, table_width, family, experts)
     elif kind == "delta":
-        blocks = delta_blocks(geo, knobs, replay, family)
+        blocks = delta_blocks(geo, knobs, replay, family, experts)
     else:
         raise ValueError(f"unknown Flash layer kind {kind!r}")
     sched = schedule(knobs)

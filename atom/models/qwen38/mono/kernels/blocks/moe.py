@@ -71,7 +71,10 @@ from atom.models.qwen38.mono.kernels.device.ops import (
 from atom.models.qwen38.mono.kernels.geometry import MoEGeometry
 from atom.models.qwen38.mono.kernels.program import PlanError, Region, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
-from atom.models.qwen38.mono.kernels.weights.aiter_moe import split_row_group
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import (
+    expert_address,
+    split_row_group,
+)
 
 WAVES = MI355X.waves
 THREADS = MI355X.threads
@@ -83,6 +86,10 @@ INT_MIN = -(2**31)
 
 
 MXFP4 = "mxfp4"  # aiter's A8W4 experts: MXFP4 weights, E8M0 codes per row and 32 K
+# ATOM's own MXFP4 experts read in place (``weights.native_experts``): ``MXFP4`` tensors with the intermediate
+# unpadded and gate / up as two halves (``Experts.split``). A format of the program (``LineMoE``'s ``wfmt``), not of a
+# tensor: its ``Experts`` are ``MXFP4`` with ``split``.
+MXFP4_ATOM = "mxfp4_atom"
 FP8BLK = "fp8blk"  # aiter's block-FP8 experts: E4M3 weights, an fp32 scale per 128 rows x 128 K
 BLK = 128  # the block-FP8 scale block (rows and K)
 ZERO_CODE = 127  # E8M0 code of 1.0: the block-FP8 weights' MFMA scale (the fp32 block scale multiplies after)
@@ -598,24 +605,25 @@ def _phys_rg(p, rg):
     (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``split_row_group(rg, n_stored / 2)``. Ints, tensors or
     traced values.
     """
-    if not getattr(p, "gu_sep", False):
+    if not p.gu_sep:
         return rg
     return split_row_group(rg, p.n_stored // 2)
+
+
+def _addr(p, rg, st):
+    """(unit, lane 0's scale dword, code byte) of the unit's row group ``rg``, K step ``st`` in one expert slot:
+    ``aiter_moe.expert_address``, the one addressing the CPU tests check."""
+    return expert_address(rg, st, p.n_stored, p.k_stored, p.gu_sep)
 
 
 def _w_issue(p, r_w, e, rg, st, lane, valid, cm=gemv.CM_NT):
     """This lane's part of expert ``e``'s weight unit (row group ``rg``, K step ``st``): MXFP4 16 B, FP8BLK 32 B (two
     16 B loads, each instruction one contiguous 1 KiB); 0 if not valid."""
+    unit = _addr(p, rg, st)[0]
     if p.fp8:
-        unit = e * (p.w_bytes // 2048) + _phys_rg(p, rg) * p.steps + st
+        unit = e * (p.w_bytes // 2048) + unit
         return gemv.load_weight(r_w, unit, lane, valid, fmt=gemv.MXFP8, cm=cm)
-    return gemv.load_weight(
-        r_w,
-        e * (p.w_bytes // 1024) + _phys_rg(p, rg) * p.steps + st,
-        lane,
-        valid,
-        cm=cm,
-    )
+    return gemv.load_weight(r_w, e * (p.w_bytes // 1024) + unit, lane, valid, cm=cm)
 
 
 def _bs_issue(p, r_s, e, rg, st):
@@ -654,18 +662,18 @@ def _mma_end(p, acc, ws):
     return fx.Vector.from_elements([acc[c] * ws for c in range(4)], fx.Float32)
 
 
-def _s_issue(p, r_s, e, rg, k1, lane):
-    """Expert ``e``'s scale dword of stored row-group pair ``_phys_rg(rg) // 2``, K-step pair ``k1`` of this lane:
-    codes of (row-group pair, st pair) at byte ``2 (st % 2) + _phys_rg(rg) % 2`` (``_code``).
-    """
-    off = e * (p.s_bytes // 4) + ((_phys_rg(p, rg) // 2) * p.spairs + k1) * 64 + lane
+def _s_issue(p, r_s, e, rg, st, lane):
+    """Expert ``e``'s scale dword of this lane holding the code of row group ``rg``, K step ``st`` (and of the K step
+    of the same pair; ``_code`` picks it): ``expert_address``."""
+    off = e * (p.s_bytes // 4) + _addr(p, rg, st)[1] + lane
     return fx.Int32(
         bo.buffer_load(r_s, off, vec_width=1, dtype=T.i32, cache_modifier=0)
     )
 
 
-def _code(dw, rg, st):
-    return dw >> ((st % 2) * 16 + (rg % 2) * 8)
+def _code(p, dw, rg, st):
+    """The E8M0 code of row group ``rg``, K step ``st`` in its scale dword ``dw`` (``_s_issue``), in the low byte."""
+    return dw >> (_addr(p, rg, st)[2] * 8)
 
 
 # ------------------------------------------------------------------ device: gate_up

@@ -20,8 +20,12 @@ import logging
 import torch
 
 from atom.models.qwen38.mono.config import BATCHES, SPEC
-from atom.models.qwen38.mono.kernels.blocks.moe import MoEArgs
-from atom.models.qwen38.mono.kernels.blocks.moe_line import set_native_experts_layout
+from atom.models.qwen38.mono.kernels.blocks.moe import (
+    FP8BLK,
+    MXFP4,
+    MXFP4_ATOM,
+    MoEArgs,
+)
 from atom.models.qwen38.mono.kernels.layer import LayerKernel
 from atom.models.qwen38.mono.kernels.prep import VerifyPrep, fused_puts
 from atom.models.qwen38.mono.kernels.program import Scenario
@@ -29,6 +33,7 @@ from atom.models.qwen38.mono.kernels.recipe import (
     FP8BLOCK,
     QUARK,
     compose_layer,
+    experts_fmt,
     rope_tables,
 )
 from atom.models.qwen38.mono.kernels.weights.source import InPlace, Packed, bind
@@ -45,10 +50,8 @@ from atom.models.qwen38.mono.weights import (
     load_layer,
     native_experts,
     own_experts,
-    verify_native_experts,
 )
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -77,9 +80,13 @@ class Kernels:
         device="cuda",
         replay: int = 0,
         family: str = QUARK,
+        experts: str | None = None,
     ):
         self.name, self.kinds, self.geo = name, kinds, geo
         self.family = family  # the checkpoint family (``recipe.FAMILIES``)
+        # the target experts' format every program of these kernels is planned for (``recipe.experts_fmt``: Quark's
+        # ``moe.MXFP4`` own copy or ``MXFP4_ATOM`` in place; ``FP8BLK``), fixed for their lifetime
+        self.experts = experts_fmt(family, experts)
         self.replay = replay  # the GDN verify's ReplaySSM record capacity (0: classic)
         self.device = torch.device(device)
         self.kernels = {}  # (kind, batch, spec, width) -> (LayerKernel, Buffers)
@@ -107,6 +114,7 @@ class Kernels:
                 table_width=width,
                 family=self.family,
                 replay=self.replay,
+                experts=self.experts,
             )
             lk = LayerKernel(program, blocks)
             self.kernels[key] = (lk, lk.kernel.buffers(self.device))
@@ -350,8 +358,23 @@ class TargetRunner:
                 "Qwen mono: dual-copy mailboxes %s",
                 "available" if dual.available() else "unavailable",
             )
+            # The experts' format, decided once from layer 0 and fixed on the kernels (one layout per program). Quark:
+            # ATOM's own MXFP4 tensors read in place (``MXFP4_ATOM``) when layer 0 holds them in that layout
+            # (``weights.native_experts``), else Mono's own copy for every layer (``MXFP4``). The block-FP8 family
+            # reads ATOM's experts in place through its own layout (``FP8BLK``, ``fp8_experts_in_place``).
+            if fp8:
+                first, why, fmt = None, "", FP8BLK
+            else:
+                first, why = native_experts(layers[0], 0, checkpoint, geo, MoEArgs())
+                fmt = MXFP4 if first is None else MXFP4_ATOM
+            native = fmt == MXFP4_ATOM
             self.kernels = Kernels(
-                "Qwen mono", ("delta", "qsa"), geo, replay=replay, family=family
+                "Qwen mono",
+                ("delta", "qsa"),
+                geo,
+                replay=replay,
+                family=family,
+                experts=fmt,
             )
             logger.info(
                 "Qwen mono: GDN verify %s; checkpoint family %s",
@@ -359,16 +382,6 @@ class TargetRunner:
                 family,
             )
             self.layers = []
-            # Quark: ATOM's own expert tensors, read in place when every layer holds them in the layout ``LineMoE``
-            # plans (``weights.native_experts``); else Mono's own copy for every layer (one layout per program).
-            # The block-FP8 family reads ATOM's experts in place through its own layout (``fp8_experts_in_place``).
-            first, why = (
-                (None, "block-FP8 experts")
-                if fp8
-                else native_experts(layers[0], 0, checkpoint, geo, MoEArgs())
-            )
-            native = first is not None
-            set_native_experts_layout(native)
             for i in range(geo.layers):
                 kind = "qsa" if geo.layer_kind(i) == "qsa" else "delta"
                 q = load_layer(
@@ -395,11 +408,6 @@ class TargetRunner:
                         raise MonoUnsupported(
                             f"Qwen mono: layer 0's experts are read in place but {why}"
                         )
-                    if envs.ATOM_QWEN38_MONO_VERIFY_EXPERTS and i in (
-                        0,
-                        geo.layers - 1,
-                    ):
-                        verify_native_experts(i, checkpoint, geo, MoEArgs(), experts)
                 self.layers.append(Layer(q, self.kernels, experts))
                 logger.info("Qwen mono: layer %d (%s) loaded", i, kind)
             for a, b in zip(self.layers, self.layers[1:]):

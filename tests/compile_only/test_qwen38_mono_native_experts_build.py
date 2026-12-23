@@ -2,10 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8 Mono's Quark delta program (GDN + MoE) with ATOM's own MXFP4 experts read in place
-(``weights.native_experts``: intermediate unpadded, gate-then-up halves) builds for every served verify batch
-through the startup resource gate, with no more VGPR spill or scratch than with Mono's own interleaved copy, and
-binds the experts in ATOM's layout. Compiles on CPU (gfx950 AOT); the layout's addressing is tested on CPU in
-tests/test_qwen38_mono.py."""
+(``moe.MXFP4_ATOM``, ``weights.native_experts``: intermediate unpadded, gate-then-up halves) builds for every served
+verify batch through the startup resource gate, with no more VGPR spill or scratch than with Mono's own interleaved
+copy, and binds the experts in ATOM's layout. Compiles on CPU (gfx950 AOT); the addressing the kernel reads them
+through (``aiter_moe.expert_address``) is tested on CPU in tests/test_qwen38_mono.py."""
 
 import pytest
 
@@ -13,6 +13,7 @@ from atom.models.qwen38.mono.config import BATCHES, SPEC
 from atom.models.qwen38.mono.families import QUARK
 from atom.models.qwen38.mono.kernels import dual, recipe
 from atom.models.qwen38.mono.kernels.blocks import moe_line
+from atom.models.qwen38.mono.kernels.blocks.moe import MXFP4, MXFP4_ATOM
 from atom.models.qwen38.mono.kernels.compile import (
     ResourceError,
     compile_traced,
@@ -28,12 +29,15 @@ from atom.models.qwen38.mono.kernels.program import Scenario, plan
 _CPU_AOT_SPILLS = {4}
 
 
-def _build(batch, native, monkeypatch):
-    # (a fresh flag the test restores; set through the setter ``TargetRunner`` calls)
-    monkeypatch.setattr(moe_line, "_NATIVE_EXPERTS", [False])
-    moe_line.set_native_experts_layout(native)
+def _build(batch, native):
     blocks, prog = recipe.compose_layer(
-        "delta", Scenario(batch, SPEC), geo=G, table_width=4096, family=QUARK, replay=16
+        "delta",
+        Scenario(batch, SPEC),
+        geo=G,
+        table_width=4096,
+        family=QUARK,
+        replay=16,
+        experts=MXFP4_ATOM if native else MXFP4,
     )
     plan(prog)
     launcher = build(prog)
@@ -55,8 +59,8 @@ def test_atoms_own_experts_build_with_no_more_spill_than_the_copy(
 ):
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(dual, "available", lambda device=None: True)
-    nat, nat_problems, lines = _build(batch, True, monkeypatch)
-    own, own_problems, _ = _build(batch, False, monkeypatch)
+    nat, nat_problems, lines = _build(batch, True)
+    own, own_problems, _ = _build(batch, False)
     if batch in _CPU_AOT_SPILLS:
         assert nat_problems == own_problems
     else:
