@@ -224,7 +224,7 @@ class LineMoE(Block):
                 2 * geo.inter,
                 geo.hidden,
                 True,
-                split=geo.inter,
+                is_gate_then_up=True,
             )
             self.w2 = M.Experts(
                 args.w2,
@@ -309,7 +309,7 @@ class LineMoE(Block):
                 w=e.w,
                 s=e.s,
                 wfmt=e.fmt,
-                gu_sep=e.gate_up and (e.fmt == M.FP8BLK or e.split > 0),
+                is_gate_then_up=e.gate_up and (e.fmt == M.FP8BLK or e.is_gate_then_up),
                 **route,
                 **kw,
             )
@@ -495,7 +495,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
     # (MXFP4: a scale dword holds two row groups' codes, the gate / up pair when interleaved; in ATOM's gate-then-up
     # halves two row groups of one half, so each row group reads its own dword: ``aiter_moe.shares_scale_dword``.
     # FP8BLK: one fp32 block scale a unit)
-    pair = gu.gw % 2 == 0 and not gu.fp8 and shares_scale_dword(gu.gu_sep)
+    pair = gu.gw % 2 == 0 and not gu.fp8 and shares_scale_dword(gu.is_gate_then_up)
     dws = {}
 
     def unit(x):

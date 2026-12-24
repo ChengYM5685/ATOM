@@ -473,7 +473,7 @@ def _row_major_experts(slots, inter, hidden, gen):
 def _held(m, slots, inter, hidden, atom):
     """``m`` as Mono reads it: ATOM's own tensors (``atom``: intermediate unpadded, gate-then-up halves, scale K
     padded to 256 with E8M0 1.0, as aiter's gfx950 ``shuffle_weight`` / ``shuffle_scale`` without GU interleave) or
-    Mono's own padded, interleaved copy (``atom_experts``). -> {part: (w, s, n_stored, k_stored, gate_then_up)}.
+    Mono's own padded, interleaved copy (``atom_experts``). -> {part: (w, s, n_stored, k_stored, is_gate_then_up)}.
     """
     (g, gs), (u, us), (d, ds) = m["gate"], m["up"], m["down"]
     if not atom:
@@ -487,7 +487,7 @@ def _held(m, slots, inter, hidden, atom):
             "gate_up": (t["w13"], t["w13_scale"], 2 * p_, hidden, False),
             "down": (t["w2"], t["w2_scale"], hidden, p_, False),
         }
-    ks2 = -(-inter // 256) * 256
+    ks2 = aiter_moe.scale_k_stored(inter)
     s2 = torch.full((slots, hidden, ks2 // 32), 127, dtype=torch.uint8)
     s2[:, :, : inter // 32] = ds
     return {
@@ -526,8 +526,9 @@ def test_expert_address_reads_every_used_unit_and_code(atom):
     for part, (w, s, n_stored, k_stored, gtu) in held.items():
         n, k = (2 * inter, hidden) if part == "gate_up" else (hidden, inter)
         wb, sb = w.view(torch.uint8).reshape(-1), s.view(torch.uint8).reshape(-1)
-        ks_stored = -(-k_stored // 256) * 256
-        w_slot, s_slot = n_stored * k_stored // 2, n_stored * ks_stored // 32
+        # the slot strides the kernel uses (``moe._GPlan.s_bytes``: ``aiter_moe.scale_slot_bytes``)
+        w_slot = n_stored * k_stored // 2
+        s_slot = aiter_moe.scale_slot_bytes(n_stored, k_stored)
         assert wb.numel() == slots * w_slot and sb.numel() == slots * s_slot
         for rg in range(n // 16):
             if (
@@ -574,9 +575,9 @@ def test_expert_layout_checks_of_atom_split_tensors(part):
     slots, inter, hidden = 2, 640, 256
     if part == "gate_up":
         n, k, ks = 2 * inter, hidden, hidden
-        params = (("gate_up", True), ("n", n), ("k", k), ("split", inter))
+        params = (("gate_up", True), ("n", n), ("k", k), ("is_gate_then_up", True))
     else:
-        n, k, ks = hidden, inter, 768
+        n, k, ks = hidden, inter, aiter_moe.scale_k_stored(inter)
         params = (("gate_up", False), ("n", n), ("k", k), ("k_weights", k))
     w = torch.randint(1, 255, (slots, n, k // 2), generator=gen, dtype=torch.uint8)
     s = torch.full((slots, n, ks // 32), 127, dtype=torch.uint8)
@@ -622,7 +623,7 @@ def _atom_layer(moe_mod, cls=None, inter=640, **flags):
     for name, value in {**fields, **flags}.items():
         setattr(method, name, value)
     slots, hidden = _GEO.experts + 1, _GEO.hidden
-    ks2 = -(-inter // 256) * 256
+    ks2 = aiter_moe.scale_k_stored(inter)
     moe = SimpleNamespace(
         quant_method=method,
         w13_weight=torch.zeros(slots, 2 * inter, hidden // 2, dtype=torch.uint8),
@@ -659,7 +660,7 @@ def test_native_experts_binds_atoms_mxfp4_method_tensors(moe_mod, monkeypatch):
 
     monkeypatch.setenv("ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1")
     layer = _atom_layer(moe_mod)
-    bound, why = native_experts(layer, 0, None, _GEO, _ARGS)
+    bound, why = native_experts(layer, 0, _GEO, _ARGS)
     assert why == "" and set(bound) == {"w13", "s13", "w2", "s2"}
     assert bound["w13"].is_shuffled and bound["w2"].is_shuffled
     # views: ATOM's own storage, no copy
@@ -694,7 +695,7 @@ def test_native_experts_refuses_each_layout_it_cannot_read(
     )
     make = _REFUSED[reason]
     layer = _atom_layer(moe_mod) if make is None else make(moe_mod)
-    bound, why = native_experts(layer, 0, None, _GEO, _ARGS)
+    bound, why = native_experts(layer, 0, _GEO, _ARGS)
     assert bound is None and reason.split(":")[0] in why, why
 
 

@@ -80,13 +80,13 @@ class Kernels:
         device="cuda",
         replay: int = 0,
         family: str = QUARK,
-        experts: str | None = None,
+        wfmt: str | None = None,
     ):
         self.name, self.kinds, self.geo = name, kinds, geo
         self.family = family  # the checkpoint family (``recipe.FAMILIES``)
         # the target experts' format every program of these kernels is planned for (``recipe.experts_fmt``: Quark's
         # ``moe.MXFP4`` own copy or ``MXFP4_ATOM`` in place; ``FP8BLK``), fixed for their lifetime
-        self.experts = experts_fmt(family, experts)
+        self.wfmt = experts_fmt(family, wfmt)
         self.replay = replay  # the GDN verify's ReplaySSM record capacity (0: classic)
         self.device = torch.device(device)
         self.kernels = {}  # (kind, batch, spec, width) -> (LayerKernel, Buffers)
@@ -114,7 +114,7 @@ class Kernels:
                 table_width=width,
                 family=self.family,
                 replay=self.replay,
-                experts=self.experts,
+                wfmt=self.wfmt,
             )
             lk = LayerKernel(program, blocks)
             self.kernels[key] = (lk, lk.kernel.buffers(self.device))
@@ -365,7 +365,7 @@ class TargetRunner:
             if fp8:
                 first, why, fmt = None, "", FP8BLK
             else:
-                first, why = native_experts(layers[0], 0, checkpoint, geo, MoEArgs())
+                first, why = native_experts(layers[0], 0, geo, MoEArgs())
                 fmt = MXFP4 if first is None else MXFP4_ATOM
             native = fmt == MXFP4_ATOM
             self.kernels = Kernels(
@@ -374,7 +374,7 @@ class TargetRunner:
                 geo,
                 replay=replay,
                 family=family,
-                experts=fmt,
+                wfmt=fmt,
             )
             logger.info(
                 "Qwen mono: GDN verify %s; checkpoint family %s",
@@ -402,7 +402,7 @@ class TargetRunner:
                     experts, why = (
                         (first, "")
                         if i == 0
-                        else native_experts(layers[i], i, checkpoint, geo, MoEArgs())
+                        else native_experts(layers[i], i, geo, MoEArgs())
                     )
                     if experts is None:
                         raise MonoUnsupported(
@@ -419,10 +419,9 @@ class TargetRunner:
                 )
             elif native:
                 logger.info(
-                    "Qwen mono: ATOM's A8W4 experts read in place for %d layers",
+                    "Qwen mono: ATOM's MXFP4 experts read in place for %d layers",
                     len(self.layers),
                 )
-                torch.cuda.empty_cache()
             else:
                 logger.info(
                     "Qwen mono: own A8W4 expert copies for %d layers (%s)",

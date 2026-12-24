@@ -73,7 +73,9 @@ from atom.models.qwen38.mono.kernels.program import PlanError, Region, Scenario,
 from atom.models.qwen38.mono.kernels.target import MI355X
 from atom.models.qwen38.mono.kernels.weights.aiter_moe import (
     expert_address,
-    split_row_group,
+    gate_then_up_row_group,
+    scale_k_stored,
+    scale_slot_bytes,
 )
 
 WAVES = MI355X.waves
@@ -87,8 +89,8 @@ INT_MIN = -(2**31)
 
 MXFP4 = "mxfp4"  # aiter's A8W4 experts: MXFP4 weights, E8M0 codes per row and 32 K
 # ATOM's own MXFP4 experts read in place (``weights.native_experts``): ``MXFP4`` tensors with the intermediate
-# unpadded and gate / up as two halves (``Experts.split``). A format of the program (``LineMoE``'s ``wfmt``), not of a
-# tensor: its ``Experts`` are ``MXFP4`` with ``split``.
+# unpadded and gate / up as two halves (``Experts.is_gate_then_up``). A format of the program (``LineMoE``'s ``wfmt``),
+# not of a tensor: its ``Experts`` are ``MXFP4`` with ``is_gate_then_up``.
 MXFP4_ATOM = "mxfp4_atom"
 FP8BLK = "fp8blk"  # aiter's block-FP8 experts: E4M3 weights, an fp32 scale per 128 rows x 128 K
 BLK = 128  # the block-FP8 scale block (rows and K)
@@ -101,9 +103,9 @@ class Experts:
     """Expert weights read in place, in one of two aiter layouts (``fmt``):
 
     - ``MXFP4``: aiter's A8W4 MoE layout, ``w`` [slots, n_stored, k_stored / 2] (fp4x2) and ``s`` [slots * n_stored,
-      ks_stored / 32] (E8M0; ``ks_stored``: ``k_stored`` rounded up to 256); gate_up either gate / up interleaved per
-      16-row block (``split`` 0, Mono's own padded copy) or ATOM's own gate-then-up halves of ``split`` rows each
-      (``aiter_moe.expert_address`` maps a unit's row group to its stored one);
+      ks_stored / 32] (E8M0; ``ks_stored``: ``aiter_moe.scale_k_stored``); gate_up either gate / up interleaved per
+      16-row block (Mono's own padded copy) or ATOM's own gate-then-up halves of ``n_stored / 2`` rows each
+      (``is_gate_then_up``; ``aiter_moe.expert_address`` maps a unit's row group to its stored one);
     - ``FP8BLK``: ATOM's block-FP8 experts (``Fp8MoEMethod`` per_1x128), ``w`` [slots, n_stored, k_stored] E4M3 in
       aiter's ``shuffle_weight(layout=(16, 16))`` (a 16 x 128 unit is 2 KiB, two 1 KiB halves of K 64: ``gemv``'s
       MXFP8 A-operand units, read unchanged) and ``s`` [slots, n_stored / 128, k_stored / 128] fp32 (row-major); gate
@@ -121,9 +123,9 @@ class Experts:
     k_stored: int
     gate_up: bool
     fmt: str = MXFP4
-    # MXFP4 only. 0: gate / up interleaved per 16-row block (Mono's own copy). Else ATOM's own (unpadded,
-    # gate-then-up) tensors: the stored rows of one half; the scale codes' K is padded to 256 (``shuffle_scale``).
-    split: int = 0
+    # MXFP4 gate_up only. False: gate / up interleaved per 16-row block (Mono's own copy). True: ATOM's own
+    # (unpadded) tensors, gate rows then up rows, ``n_stored / 2`` each.
+    is_gate_then_up: bool = False
 
     def __post_init__(self):
         if self.fmt == FP8BLK:
@@ -133,7 +135,7 @@ class Experts:
                 or self.n % BLK
                 or self.k % BLK
                 or (self.gate_up and (self.n // 2) % BLK)
-                or self.split
+                or self.is_gate_then_up
             ):
                 raise ValueError(
                     f"{self}: block-FP8 experts are unpadded, n and k (and the gate / up halves) multiples of {BLK}"
@@ -145,13 +147,11 @@ class Experts:
             raise ValueError(
                 f"{self}: n % 16, k % 128, n_stored % 32 and k_stored % 128 must be 0"
             )
-        if self.gate_up and not self.split and self.k_stored % 256:
+        if self.gate_up and not self.is_gate_then_up and self.k_stored % 256:
             raise ValueError(f"{self}: an interleaved slot needs k_stored % 256 == 0")
-        if self.split and (
-            not self.gate_up or self.n_stored != 2 * self.split or self.split % 32
-        ):
+        if self.is_gate_then_up and (not self.gate_up or self.n_stored % 64):
             raise ValueError(
-                f"{self}: split halves need gate_up, n_stored == 2 x split, split % 32 == 0"
+                f"{self}: gate-then-up halves need gate_up and n_stored % 64 == 0 (halves of whole row-group pairs)"
             )
         if self.n > self.n_stored or self.k > self.k_stored:
             raise ValueError(
@@ -166,8 +166,8 @@ class Experts:
 
     @property
     def ks_stored(self) -> int:
-        """The scale codes' stored K (aiter pads K / 32 to a multiple of 8)."""
-        return -(-self.k_stored // 256) * 256
+        """The scale codes' stored K (``aiter_moe.scale_k_stored``)."""
+        return scale_k_stored(self.k_stored)
 
     def weight_specs(self) -> tuple:
         from atom.models.qwen38.mono.kernels.weights.source import (
@@ -195,8 +195,8 @@ class Experts:
                     params=params,
                 ),
             )
-        if self.split:
-            params += (("split", self.split),)
+        if self.is_gate_then_up:
+            params += (("is_gate_then_up", True),)
         if self.ks_stored != self.k_stored:
             params += (("k_weights", self.k_stored),)
         return (
@@ -271,9 +271,9 @@ class _GPlan:
     rows_all: int = 0  # the step's rows (chunks of ``rows``; 0: one chunk)
     kind: str = "swiglu"  # linear._items' epilogue kind (gate_up)
     wfmt: str = MXFP4  # the experts' format (``Experts.fmt``)
-    # gate_up stored as gate-then-up halves (FP8BLK, or ATOM's own MXFP4 tensors: ``Experts.split``); the unit's
-    # row groups interleave them
-    gu_sep: bool = False
+    # gate_up stored as gate-then-up halves (FP8BLK, or ATOM's own MXFP4 tensors: ``Experts.is_gate_then_up``); the
+    # unit's row groups interleave them
+    is_gate_then_up: bool = False
 
     @property
     def fp8(self):
@@ -304,14 +304,10 @@ class _GPlan:
         return self.n_stored * self.k_stored // 2
 
     @property
-    def ks_stored(self):  # the scale codes' stored K (``Experts.ks_stored``)
-        return -(-self.k_stored // 256) * 256
-
-    @property
     def s_bytes(self):  # one expert's scales
         if self.fp8:
             return (self.n_stored // BLK) * (self.k_stored // BLK) * 4
-        return self.n_stored * self.ks_stored // 32
+        return scale_slot_bytes(self.n_stored, self.k_stored)
 
     @property
     def steps(self):  # stored K steps of an expert
@@ -598,19 +594,19 @@ def _tensor_rsrc(k, p):
 def _phys_rg(p, rg):
     """FP8BLK's block scales (``_bs_issue``; MXFP4 addresses go through ``aiter_moe.expert_address``): the stored
     row group of the unit's row group ``rg``: itself when gate / up are interleaved per 16-row block; in gate-then-up
-    halves (``p.gu_sep``: FP8BLK gate_up) the units interleave them
-    (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``split_row_group(rg, n_stored / 2)``. Ints, tensors or
-    traced values.
+    halves (``p.is_gate_then_up``: FP8BLK gate_up) the units interleave them
+    (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``gate_then_up_row_group(rg, n_stored / 2)``. Ints,
+    tensors or traced values.
     """
-    if not p.gu_sep:
+    if not p.is_gate_then_up:
         return rg
-    return split_row_group(rg, p.n_stored // 2)
+    return gate_then_up_row_group(rg, p.n_stored // 2)
 
 
 def _addr(p, rg, st):
     """(unit, lane 0's scale dword, code byte) of the unit's row group ``rg``, K step ``st`` in one expert slot:
     ``aiter_moe.expert_address``, the one addressing the CPU tests check."""
-    return expert_address(rg, st, p.n_stored, p.k_stored, p.gu_sep)
+    return expert_address(rg, st, p.n_stored, p.k_stored, p.is_gate_then_up)
 
 
 def _w_issue(p, r_w, e, rg, st, lane, valid, cm=gemv.CM_NT):

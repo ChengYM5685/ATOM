@@ -397,7 +397,7 @@ def own_experts(
 
 
 def native_experts(
-    layer, index: int, checkpoint, geo, args
+    layer, index: int, geo, args
 ) -> tuple[dict[str, torch.Tensor] | None, str]:
     """ATOM's own expert tensors of target layer ``index`` (``layer.mlp.experts``), for Mono to read in place
     (``ATOM_QWEN38_MONO_NATIVE_EXPERTS``, default on; the programs then plan ``moe.MXFP4_ATOM``) instead of keeping
@@ -435,12 +435,11 @@ def native_experts(
     if not (getattr(w13, "is_shuffled", False) and getattr(w2, "is_shuffled", False)):
         return None, f"layer {index}: ATOM's expert weights are not shuffled"
     slots, inter, hidden = geo.experts + 1, geo.moe_inter, geo.hidden
-    ks2 = -(-inter // 256) * 256
     want = {
         "w13": (slots, 2 * inter, hidden // 2),
         "w2": (slots, hidden, inter // 2),
         "s13": (slots * 2 * inter, hidden // 32),
-        "s2": (slots * hidden, ks2 // 32),
+        "s2": (slots * hidden, aiter_moe.scale_k_stored(inter) // 32),
     }
     got = {
         n: tuple(t.shape)
