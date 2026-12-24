@@ -28,6 +28,20 @@ def gpu_host():
         pytest.fail(f"tests/gpu runs on a GPU host: {missing}", pytrace=False)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def gpu_profiler(gpu_host):
+    """Start this process's torch profiler on the GPU too, before any test.
+    On ROCm 10.3 a process whose first torch.profiler session traces only the
+    CPU records no HIP event in any later one: an xdist worker that ran
+    test_output_transfer or test_sampler_greedy_rows (CPU only) before
+    test_dcp_topk's launch count counted 0 launches."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]):
+        torch.zeros(1, device="cuda").add_(1)
+        torch.cuda.synchronize()
+
+
 def pytest_runtest_setup(item):
     # The arch first: a test for another arch skips whatever its GPU count.
     arch = item.get_closest_marker("arch")
